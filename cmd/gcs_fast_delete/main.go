@@ -3,13 +3,16 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"math"
+	"net/http"
 	"net/url"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"cloud.google.com/go/storage"
@@ -20,6 +23,7 @@ import (
 	"github.com/streamingfast/cli/sflags"
 	"github.com/streamingfast/logging"
 	"go.uber.org/zap"
+	"google.golang.org/api/googleapi"
 	"google.golang.org/api/iterator"
 )
 
@@ -29,7 +33,7 @@ var client *storage.Client
 
 var zlog, _ = logging.ApplicationLogger("gcs_fast_delete", "github.com/streamingfast/tooling/cmd/gcs_fast_delete",
 	logging.WithConsoleToStderr(),
-	logging.WithDefaultSpec(".*=error"),
+	logging.WithDefaultSpec(".*=info"),
 )
 
 func main() {
@@ -170,25 +174,40 @@ func processStream(ctx context.Context, cmd *cobra.Command, bucketName string, f
 	fmt.Println()
 	fmt.Printf("Starting deletion for %s (%s)....\n", bucket.BucketName(), fileSequence.Tag)
 
+	ctx, cancelTimeout := context.WithTimeout(ctx, 6*time.Hour)
+	defer cancelTimeout()
+
+	ctx, abort := context.WithCancelCause(ctx)
+	defer abort(nil)
+
+	stats := &deleteStats{}
 	jobs := make(chan job, 1000)
 	var wg sync.WaitGroup
 
-	for w := 1; w <= 250; w++ {
+	for range 250 {
 		wg.Add(1)
-		go worker(ctx, cmd, w, &wg, jobs)
+		go func() {
+			defer wg.Done()
+			worker(ctx, cmd, abort, stats, jobs)
+		}()
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, 6*time.Hour)
-	defer cancel()
-
 	fileCount := 0
+	var listErr error
+produce:
 	for obj, err := range fileSequence.List(ctx, Unlimited) {
 		if err != nil {
-			return fmt.Errorf("error reading file from stream: %w", err)
+			listErr = fmt.Errorf("error reading file from stream: %w", err)
+			break
+		}
+
+		select {
+		case jobs <- job{file: obj, bucket: bucket}:
+		case <-ctx.Done():
+			break produce
 		}
 
 		fileCount++
-		jobs <- job{file: obj, bucket: bucket}
 		if fileCount%1000 == 0 {
 			zlog.Info("progress", zap.Int("processed", fileCount), zap.String("bucket", bucketName))
 		}
@@ -198,8 +217,32 @@ func processStream(ctx context.Context, cmd *cobra.Command, bucketName string, f
 	fmt.Println("Waiting for jobs to complete ....")
 	wg.Wait()
 
-	fmt.Printf("Deleted %d files from %s (%s) in %s\n", fileCount, bucket.BucketName(), fileSequence.Tag, time.Since(start))
+	deleted, failed := stats.deleted.Load(), stats.failed.Load()
+	verb := "Deleted"
+	if dryRun {
+		verb = "Would have deleted"
+	}
+
+	fmt.Printf("%s %d files from %s (%s) in %s (%d failed)\n", verb, deleted, bucket.BucketName(), fileSequence.Tag, time.Since(start), failed)
+
+	if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, context.Canceled) {
+		return fmt.Errorf("deletion aborted: %w", cause)
+	}
+
+	if listErr != nil {
+		return listErr
+	}
+
+	if failed > 0 {
+		return fmt.Errorf("failed to delete %d of %d files", failed, deleted+failed)
+	}
+
 	return nil
+}
+
+type deleteStats struct {
+	deleted atomic.Int64
+	failed  atomic.Int64
 }
 
 func processBucket(ctx context.Context, cmd *cobra.Command, bucketRaw string) error {
@@ -294,18 +337,48 @@ type job struct {
 	bucket *storage.BucketHandle
 }
 
-func worker(ctx context.Context, cmd *cobra.Command, _ int, wg *sync.WaitGroup, jobs <-chan job) {
-	defer wg.Done()
+func worker(ctx context.Context, cmd *cobra.Command, abort context.CancelCauseFunc, stats *deleteStats, jobs <-chan job) {
 	for j := range jobs {
-		err := deleteFile(ctx, cmd, j.bucket, j.file)
-		if err != nil {
-			zlog.Info("retrying file", zap.Stringer("file", j.file))
-			err = deleteFile(ctx, cmd, j.bucket, j.file)
-			if err != nil {
-				zlog.Info("skipping failed file", zap.Stringer("file", j.file))
-			}
+		// Once aborted, drain remaining jobs without touching them.
+		if ctx.Err() != nil {
+			continue
 		}
+
+		err := deleteFile(ctx, cmd, j.bucket, j.file)
+		if err != nil && !isPermissionDenied(err) {
+			zlog.Info("retrying file", zap.Stringer("file", j.file), zap.Error(err))
+			err = deleteFile(ctx, cmd, j.bucket, j.file)
+		}
+
+		if err == nil {
+			stats.deleted.Add(1)
+			continue
+		}
+
+		// Permission errors apply to every object of the bucket, no point continuing.
+		if isPermissionDenied(err) {
+			stats.failed.Add(1)
+			abort(fmt.Errorf("permission denied deleting %s: %w", j.file, err))
+			continue
+		}
+
+		// Delete calls cut short by an abort are not real failures.
+		if ctx.Err() != nil {
+			continue
+		}
+
+		stats.failed.Add(1)
+		fmt.Fprintf(os.Stderr, "Failed to delete %s: %s\n", j.file, err)
 	}
+}
+
+func isPermissionDenied(err error) bool {
+	var apiErr *googleapi.Error
+	if errors.As(err, &apiErr) {
+		return apiErr.Code == http.StatusForbidden || apiErr.Code == http.StatusUnauthorized
+	}
+
+	return false
 }
 
 // listFiles lists objects within specified bucket. With --all-versions, every
@@ -385,7 +458,7 @@ func deleteFile(ctx context.Context, cmd *cobra.Command, bucket *storage.BucketH
 		fmt.Println("Would delete " + obj.String())
 	} else {
 		if err := o.Delete(ctx); err != nil {
-			return fmt.Errorf("Object(%q).Delete: %v", obj, err)
+			return fmt.Errorf("Object(%q).Delete: %w", obj, err)
 		}
 	}
 
