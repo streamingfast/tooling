@@ -11,3 +11,7 @@
 - `gh-manage-workflows`: `disable`/`enable` now gracefully skip GitHub-managed workflows (Dependabot, Pages, ... — API paths under `dynamic/`), which GitHub rejects with `HTTP 422`, printing the full path and the reason. A failing toggle no longer aborts the whole run: it is reported as a warning, the remaining workflows are processed, and the command exits non-zero at the end. `list` omits synthetic workflows and `list --all` shows the workflow path.
 
 - `go_bump --pr` now validates that the package(s) you actually requested were upgraded by `go get`. When a requested package was already at the desired version (so only unrelated transitive dependencies got bumped), the command aborts the PR flow, lists what was/wasn't upgraded, and interactively asks whether to revert the unrelated `go.mod`/`go.sum` changes before returning to the original branch.
+
+### Fixed
+
+- `gcs_fast_delete` no longer reports success when deletes fail. The final count now reflects objects actually deleted (plus a failed count), each failure is printed to stderr, the run aborts on the first permission denied error (`403`/`401`) instead of silently skipping every object, the command exits non-zero when any delete failed, and logging now defaults to `info` so progress and retries are visible.
